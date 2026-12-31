@@ -768,6 +768,10 @@ const BRIDGE_SCRIPT: &str = concat!(
     }
     port = transfer[0];
     port.onmessage = e => {
+      // The page already received keyup. Only did-keydown feeds the workbench's keybindings.
+      if (e.data.channel === 'did-keyup') {
+        return;
+      }
       const { channel, data } = e.data;
       // webviewElement.ts relays mouse activity to the outer DOM window. GPUI has no listener for it.
       if (channel === 'did-mouse-move') {
