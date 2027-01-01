@@ -74,7 +74,7 @@ impl Slide {
     /// texture, as those of another part are and the first after some without a mark. `None` if they have none, as of a
     /// page that is still to run the script, which it is then told again. The texture has them once `uploaded` says so.
     pub fn painted(&mut self, mark: [u32; 2]) -> Option<(f32, bool)> {
-        let [MAGIC, top] = mark else {
+        let [MAGIC, top @ 0..=0x00ff_ffff] = mark else {
             self.told = None;
             self.missed = true;
             return None;
@@ -208,6 +208,11 @@ mod tests {
         slide.uploaded(slide.top);
         assert_eq!(slide.painted_top(), slide.top);
         assert_eq!(slide.painted([MAGIC, color]), Some((slide.top, false)));
+        // An unreadable second sample is not a 24-bit RGB offset.
+        assert_eq!(slide.painted([MAGIC, u32::MAX]), None);
+        assert_eq!(slide.painted_top(), slide.top);
+        assert!(slide.script().is_some());
+        assert_eq!(slide.painted([MAGIC, color]), Some((slide.top, true)));
     }
 
     #[test]
