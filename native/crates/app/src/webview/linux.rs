@@ -13,7 +13,7 @@ use std::os::unix::fs::MetadataExt;
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_openssl::SslStream;
 use base64::Engine;
@@ -376,6 +376,9 @@ fn live_views() -> Vec<Rc<Offscreen>> {
 
 fn upload_painted(cx: &mut App) {
     for view in live_views() {
+        if !view.window.is_visible() {
+            continue;
+        }
         // A cursor change alone damages no pixels. Repaint just the view that registered the hitboxes.
         if let Some(cursor) = view.pending_cursor.take() {
             let mut state = view.state.borrow_mut();
@@ -383,9 +386,21 @@ fn upload_painted(cx: &mut App) {
                 cx.notify(id);
             }
         }
-        let Some(handle) = view.state.borrow().window.filter(|_| view.state.borrow().damage.is_some()) else { continue };
-        let _ = handle.update(cx, |_, window, cx| view.upload(window, cx));
-        view.send_slide();
+        let handle = {
+            let state = view.state.borrow();
+            state.window.filter(|_| state.can_upload())
+        };
+        if let Some(handle) = handle {
+            let _ = handle.update(cx, |_, window, cx| view.upload(window, cx));
+        }
+        // A button report or its timeout can free a slide without any damage. Only `show` may send the
+        // script, as the listeners and popup anchor must use its origin from then on.
+        let state = view.state.borrow();
+        if let Some(id) = state.painted_in
+            && state.slide.as_ref().is_some_and(|slide| slide.ready(state.pressed))
+        {
+            cx.notify(id);
+        }
     }
 }
 
@@ -456,6 +471,8 @@ struct OffscreenState {
     texture: Option<(DynamicTexture, gpui::Size<DevicePixels>)>,
     /// What GTK painted since the last upload, in device pixels from the view's origin.
     damage: Option<Bounds<DevicePixels>>,
+    upload_failures: u8,
+    retry_after_paint: bool,
     cursor: CursorStyle,
     keyboard: bool,
     /// The view was sent Control's press and not its release (`send_control`).
@@ -502,6 +519,28 @@ struct Anchor {
 }
 
 impl OffscreenState {
+    /// Fresh damage, a remap or a resize resumes uploads, including any pixels the renderer refused.
+    fn damaged(&mut self, painted: Bounds<DevicePixels>) {
+        self.damage = Some(self.damage.map_or(painted, |damage| damage.union(&painted)));
+        self.upload_failures = 0;
+        self.retry_after_paint = false;
+    }
+
+    fn can_upload(&self) -> bool {
+        self.damage.is_some() && !self.retry_after_paint && self.upload_failures <= Self::UPLOAD_RETRIES
+    }
+
+    /// A frame lets the renderer drain its staged uploads. Stop asking for frames and reading back the same
+    /// surface if the failure persists, e.g. a texture larger than the GPU accepts.
+    const UPLOAD_RETRIES: u8 = 2;
+
+    fn retry_upload(&mut self, region: Bounds<DevicePixels>) -> bool {
+        self.damage = Some(region);
+        self.upload_failures += 1;
+        self.retry_after_paint = self.upload_failures <= Self::UPLOAD_RETRIES;
+        self.retry_after_paint
+    }
+
     /// Whether this view gives up the keyboard when `taker` gets it: a window has one focused element, as upstream's
     /// document has one focused iframe. A view not placed yet has no window to share.
     fn loses_keyboard_to(&self, taker: &OffscreenState) -> bool {
@@ -640,13 +679,21 @@ impl Offscreen {
         let view = Rc::new(Offscreen { web, window, state: RefCell::new(OffscreenState { zoom: 1., ..Default::default() }), pending_cursor: Cell::default(), order: RefCell::default() });
         view.follow_press_reports();
         let weak = Rc::downgrade(&view);
+        view.web.connect_load_changed(move |_, event| {
+            if event == webkit2gtk::LoadEvent::Finished
+                && let Some(view) = weak.upgrade()
+                && let Some(slide) = view.state.borrow_mut().slide.as_mut()
+            {
+                slide.loaded();
+            }
+        });
+        let weak = Rc::downgrade(&view);
         view.window.connect_damage_event(move |window, event| {
             let Some(view) = weak.upgrade() else { return false };
             let scale = window.scale_factor();
             let area = event.area();
             let painted = Bounds::new(point(DevicePixels(area.x() * scale), DevicePixels(area.y() * scale)), size(DevicePixels(area.width() * scale), DevicePixels(area.height() * scale)));
-            let mut state = view.state.borrow_mut();
-            state.damage = Some(state.damage.map_or(painted, |damage| damage.union(&painted)));
+            view.state.borrow_mut().damaged(painted);
             false
         });
         view.window.show_all();
@@ -684,8 +731,12 @@ impl Offscreen {
     /// The view gives the keyboard back first, as a hidden view always did.
     fn hide(self: &Rc<Self>) {
         self.release_keyboard();
-        // A hidden view hears no pinch, so it misses the start of the next one.
-        self.state.borrow_mut().pinch_scale = None;
+        // A hidden view can miss the release of a button and the start of the next pinch.
+        {
+            let mut state = self.state.borrow_mut();
+            state.pressed = false;
+            state.pinch_scale = None;
+        }
         if self.window.is_visible() {
             self.window.hide();
             pump::nudge_pump();
@@ -697,7 +748,8 @@ impl Offscreen {
     /// the page, or with `slides` as the part of it a `Slide` holds.
     fn show(self: &Rc<Self>, window: &mut Window, page: Bounds<Pixels>, clip: Bounds<Pixels>, slides: bool, hit_rects: Vec<Bounds<Pixels>>, hole: Option<Bounds<Pixels>>, cx: &mut App) {
         // A view `hide` unmapped is mapped again: WebKit paints it anew, into `damage`.
-        if !self.window.is_visible() {
+        let remapped = !self.window.is_visible();
+        if remapped {
             self.window.show();
             pump::nudge_pump();
         }
@@ -721,7 +773,8 @@ impl Offscreen {
         // The offscreen surface must hold both samples even when the visible notebook is narrower.
         let width = if slides { frame.size.width.max(px(2. * slide::MARK_WIDTH)) } else { frame.size.width };
         let (width, height) = (gtk_size(width), gtk_size(view_height));
-        if resize_to(&mut self.state.borrow_mut().size, (width, height)) {
+        let resized = resize_to(&mut self.state.borrow_mut().size, (width, height));
+        if resized {
             pump::nudge_pump();
             self.web.set_size_request(width, height);
             self.window.resize(width, height);
@@ -741,9 +794,9 @@ impl Offscreen {
                 self.web.set_zoom_level(zoom);
                 pump::nudge_pump();
             }
-            if state.shown != shown {
+            if remapped || resized || state.shown != shown {
                 state.shown = shown;
-                state.damage = Some(shown);
+                state.damaged(shown);
             }
             moved && state.keyboard
         };
@@ -760,6 +813,9 @@ impl Offscreen {
             move |_, hitboxes, window, _| {
                 let mut state = view.state.borrow_mut();
                 state.painted_in = Some(window.current_view());
+                if std::mem::take(&mut state.retry_after_paint) {
+                    pump::nudge_pump();
+                }
                 for hitbox in &hitboxes {
                     window.set_cursor_style(state.cursor, hitbox);
                 }
@@ -902,74 +958,74 @@ impl Offscreen {
         let state = &mut *guard;
         let Some(mut damage) = state.damage.take() else { return };
         let shown = state.shown;
+        if shown.is_empty() {
+            return;
+        }
+        let painted_in = state.painted_in;
+        let redraw = |window: &mut Window, cx: &mut App| match painted_in {
+            Some(view) => cx.notify(view),
+            None => window.refresh(),
+        };
         // The top of the part of the page GTK's pixels show.
         let mut part = None;
+        let mut changed = false;
         if state.slide.is_some() {
             let Some(painted) = self.read_mark(state.zoom, state.size.map_or(0, |(_, height)| height)) else {
-                // A failed surface read tells us nothing about the page. Retry the pending pixels
-                // on the next pump without repeatedly asking WebKit to run the same script.
-                state.damage = Some(damage);
+                // A failed read says nothing about the page. Keep the pixels pending without resending the script.
+                if state.retry_upload(damage) {
+                    redraw(window, cx);
+                }
                 return;
             };
             let slide = state.slide.as_mut().expect("checked above");
             let Some((top, all_new)) = slide.painted(painted) else { return };
             part = Some(top);
-            // Another part than the texture's: all of them go, and to another place. Were they refused below, the frame
-            // asked for here takes the uploads the renderer still holds.
+            // Another part than the texture's: all of it goes, and to another place.
             if all_new {
                 damage = shown;
-                match state.painted_in {
-                    Some(view) => cx.notify(view),
-                    None => window.refresh(),
-                }
+                changed = true;
             }
-        }
-        if shown.is_empty() {
-            return;
         }
         let rebuild = state.texture.is_none_or(|(_, size)| size != shown.size);
         let region = if rebuild { shown } else { damage.intersect(&shown) };
         if region.is_empty() {
             return;
         }
-        PIXELS.with_borrow_mut(|pixels| {
-            let Some(stride) = self.read(region, pixels) else {
-                state.damage = Some(region);
-                return;
-            };
+        let uploaded = PIXELS.with_borrow_mut(|pixels| {
+            let stride = self.read(region, pixels)?;
             if rebuild {
-                let Ok(texture) = window.create_dynamic_texture(shown.size, pixels, stride) else {
-                    // The next pump retries the whole new surface. Keep the last uploaded pixels and their origin.
-                    state.damage = Some(shown);
-                    return;
-                };
+                let texture = window.create_dynamic_texture(shown.size, pixels, stride).ok()?;
                 if let Some((old, _)) = state.texture.replace((texture, shown.size)) {
                     window.remove_dynamic_texture(old);
                 }
-                if let Some((slide, top)) = state.slide.as_mut().zip(part) {
-                    slide.uploaded(top);
-                }
-                // The view painting the texture paints the new one; the rest of the window is as it was.
-                match state.painted_in {
-                    Some(view) => cx.notify(view),
-                    None => window.refresh(),
-                }
-                return;
+            } else {
+                let (texture, _) = state.texture.expect("not rebuilt");
+                let at = Bounds::new(point(region.origin.x - shown.origin.x, region.origin.y - shown.origin.y), region.size);
+                window.update_dynamic_texture(texture, at, pixels, stride).ok()?;
             }
-            let (texture, _) = state.texture.expect("not rebuilt");
-            let at = Bounds::new(point(region.origin.x - shown.origin.x, region.origin.y - shown.origin.y), region.size);
-            if window.update_dynamic_texture(texture, at, pixels, stride).is_err() {
-                // The renderer still holds earlier uploads; this region goes again after the next frame.
-                state.damage = Some(region);
-            } else if let Some((slide, top)) = state.slide.as_mut().zip(part) {
-                slide.uploaded(top);
-            }
+            Some(())
         });
+        if uploaded.is_none() {
+            if state.retry_upload(region) {
+                redraw(window, cx);
+            }
+            return;
+        }
+        if let Some((slide, top)) = state.slide.as_mut().zip(part) {
+            slide.uploaded(top);
+        }
+        if rebuild || changed {
+            redraw(window, cx);
+        }
     }
 
     /// Has the page show the part its `Slide` asks for, unless it was told already.
     fn send_slide(&self) {
-        let script = self.state.borrow_mut().slide.as_mut().and_then(slide::Slide::script);
+        let script = {
+            let mut state = self.state.borrow_mut();
+            let pressed = state.pressed;
+            state.slide.as_mut().and_then(|slide| slide.script(pressed))
+        };
         if let Some(script) = script {
             self.web.evaluate_javascript(&script, None, None, None::<&gio::Cancellable>, |_| {});
             pump::nudge_pump();
@@ -1079,6 +1135,11 @@ impl Offscreen {
     fn send_pointer(&self, pointer: GdkPointer, position: gpui::Point<Pixels>) {
         let GdkPointer { kind, button, state } = pointer;
         let Some(target) = self.web.window() else { return };
+        if matches!(kind, gdk::ffi::GDK_BUTTON_PRESS | gdk::ffi::GDK_BUTTON_RELEASE)
+            && let Some(slide) = self.state.borrow_mut().slide.as_mut()
+        {
+            slide.button_sent(kind == gdk::ffi::GDK_BUTTON_PRESS, Instant::now());
+        }
         let zoom = self.state.borrow().zoom;
         let (x, y) = (f64::from(f32::from(position.x)) * zoom, f64::from(f32::from(position.y)) * zoom);
         // SAFETY: a new event of `kind`, whose union member matches it; the event owns the window reference it is
@@ -1200,8 +1261,18 @@ impl Offscreen {
         });
         let Some(content) = self.web.user_content_manager() else { return };
         let view = Rc::downgrade(self);
-        content.connect_script_message_received(Some(press_order::PRESS_HANDLER), move |_, _| {
-            if let Some(view) = view.upgrade() {
+        content.connect_script_message_received(Some(press_order::PRESS_HANDLER), move |_, result| {
+            let Some(view) = view.upgrade() else { return };
+            let Some(event) = result.js_value().map(|value| value.to_string()) else { return };
+            let down = match event.as_str() {
+                "mousedown" => true,
+                "mouseup" => false,
+                _ => return,
+            };
+            if let Some(slide) = view.state.borrow_mut().slide.as_mut() {
+                slide.button_reported(down);
+            }
+            if down {
                 let keys = view.order.borrow_mut().reported();
                 view.send_keys(keys);
             }
@@ -1818,15 +1889,21 @@ pub fn place(view: &View, window: &mut Window, bounds: Bounds<Pixels>, cx: &mut 
 /// The notebook's back layer webview (backLayerWebView.ts) lies behind the cells upstream; here GPUI draws it over its
 /// layer inside the notebook list only, and presses reach the webview over its outputs and markdown previews only,
 /// GPUI's cells everywhere else.
-pub struct ClipView;
+pub struct ClipView(Weak<Offscreen>);
 
 impl ClipView {
-    pub fn hide(&self) {}
+    pub fn hide(&self) {
+        // A covered notebook hides just its clip. Leave a page awaiting its first placement free to initialize.
+        let Some(view) = self.0.upgrade() else { return };
+        if view.state.borrow().window.is_some() && view.window.is_visible() {
+            view.hide();
+        }
+    }
 
     pub fn remove(&self) {}
 
-    pub fn new(_window: &Window, _webview: &Webview) -> Retained<Self> {
-        Rc::new(ClipView)
+    pub fn new(_window: &Window, webview: &Webview) -> Retained<Self> {
+        Rc::new(ClipView(Rc::downgrade(&webview.view())))
     }
 
     /// Shows the webview inside `bounds` (GPUI window coordinates), its frame at `webview_frame`, and hit rects and the
@@ -2306,24 +2383,27 @@ mod tests {
         }
     }
 
+    struct TestPage(super::View);
+
+    impl gpui::Render for TestPage {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+            use gpui::{Bounds, Styled, canvas, point, px, size};
+            let view = self.0.clone();
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.)));
+            canvas(move |_, window, cx| super::place(&view, window, bounds, cx), |_, _, _, _| {}).size_full()
+        }
+    }
+
     /// WebKit starts kinetic scrolling only when the last precise event is a stop.
     #[gpui::test]
     fn a_touchpad_scroll_reaches_webkit_with_its_source_and_stop(cx: &mut gpui::TestAppContext) {
         use std::{cell::RefCell, rc::Rc};
 
-        use gpui::{Bounds, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, canvas, point, px, size, prelude::*};
+        use gpui::{ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point, px};
         use gtk::prelude::*;
 
         if !in_gtk_child("a_touchpad_scroll_reaches_webkit_with_its_source_and_stop") {
             return;
-        }
-        struct Page(super::View);
-        impl gpui::Render for Page {
-            fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
-                let view = self.0.clone();
-                let bounds = Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.)));
-                canvas(move |_, window, cx| super::place(&view, window, bounds, cx), |_, _, _, _| {}).size_full()
-            }
         }
         let view = super::Offscreen::new(webkit2gtk::WebView::new());
         let events = Rc::new(RefCell::new(Vec::new()));
@@ -2333,7 +2413,7 @@ mod tests {
             received.borrow_mut().push((touchpad, event.is_scroll_stop_event(), event.delta()));
             gtk::glib::Propagation::Stop
         });
-        let (_, cx) = cx.add_window_view(|_, _| Page(view));
+        let (_, cx) = cx.add_window_view(|_, _| TestPage(view));
         cx.update(|window, cx| drop(window.draw(cx)));
         let position = point(px(50.), px(50.));
         cx.simulate_mouse_move(position, None, Modifiers::none());
@@ -2348,6 +2428,68 @@ mod tests {
             cx.simulate_event(ScrollEvent { position, delta, touch_phase, source, modifiers: Modifiers::none() });
         }
         assert_eq!(*events.borrow(), [(true, false, (0.1, 0.5)), (true, true, (0., 0.)), (false, false, (0., 1.)), (false, false, (0., 0.))]);
+    }
+
+    #[gpui::test]
+    fn refused_uploads_wait_for_paint_and_stop_until_fresh_damage_or_remap(cx: &mut gpui::TestAppContext) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        use gpui::{Bounds, DevicePixels, DynamicTextureId, Size, point, size};
+
+        if !in_gtk_child("refused_uploads_wait_for_paint_and_stop_until_fresh_damage_or_remap") {
+            return;
+        }
+        // The texture backend is process-wide. Only this test runs in the GTK child.
+        #[derive(Default)]
+        struct Renderer {
+            creates: AtomicUsize,
+            updates: AtomicUsize,
+        }
+        impl gpui::DynamicTexturePlatform for Renderer {
+            fn create_texture(&self, _: DynamicTextureId, _: Size<DevicePixels>, _: &[u8]) -> anyhow::Result<()> {
+                anyhow::ensure!(self.creates.fetch_add(1, Relaxed) >= 3, "refused texture");
+                Ok(())
+            }
+            fn update_texture(&self, _: DynamicTextureId, _: Bounds<DevicePixels>, _: &[u8]) -> anyhow::Result<()> {
+                anyhow::ensure!(self.updates.fetch_add(1, Relaxed) > 0, "queue full");
+                Ok(())
+            }
+            fn remove_texture(&self, _: DynamicTextureId) {}
+        }
+        let renderer = Arc::new(Renderer::default());
+        gpui::set_dynamic_texture_platform(renderer.clone());
+        let view = super::Offscreen::new(webkit2gtk::WebView::new());
+        let (_, cx) = cx.add_window_view(|_, _| TestPage(view.clone()));
+        cx.update(|window, cx| drop(window.draw(cx)));
+        let shown = view.state.borrow().shown;
+        for _ in 0..6 {
+            cx.cx.update(super::upload_painted);
+        }
+        assert_eq!(renderer.creates.load(Relaxed), 3, "two retries, then no more readbacks");
+        assert_eq!(view.state.borrow().damage, Some(shown));
+        view.state.borrow_mut().pressed = true;
+        super::ClipView(std::rc::Rc::downgrade(&view)).hide();
+        assert!(!view.state.borrow().pressed, "the release may go to the overlay");
+        let patch = Bounds::new(point(DevicePixels(3), DevicePixels(4)), size(DevicePixels(2), DevicePixels(1)));
+        view.state.borrow_mut().damaged(patch);
+        assert!(view.state.borrow().can_upload());
+        cx.cx.update(super::upload_painted);
+        assert_eq!(renderer.creates.load(Relaxed), 3, "a hidden clip waits for remapping");
+        cx.update(|window, _| window.refresh());
+        cx.cx.update(super::upload_painted);
+        let texture = view.state.borrow().texture.expect("remapping retries creation");
+        view.state.borrow_mut().damaged(patch);
+        cx.cx.update(|cx| {
+            super::upload_painted(cx);
+            super::upload_painted(cx);
+            assert_eq!(renderer.updates.load(Relaxed), 1, "no retry before the frame");
+        });
+        assert_eq!(view.state.borrow().damage, Some(patch));
+        assert_eq!(view.state.borrow().texture, Some(texture));
+        cx.cx.update(super::upload_painted);
+        assert_eq!(renderer.updates.load(Relaxed), 2);
+        assert!(view.state.borrow().damage.is_none());
     }
 
     /// GTK lives on the one thread that initialized it, and a test of dialog/linux.rs initializes it in this binary too,

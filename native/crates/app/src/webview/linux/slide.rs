@@ -11,7 +11,13 @@
 //! frame has to say which part it shows: the host page paints the part's top into a mark below the part in the same
 //! rendering update that moves the frames. The texture stays where its own mark says until a frame of the next part
 //! comes, so what it shows always scrolls with the cells. The pointer goes by the part the page was told last instead: WebKit
-//! runs the script before it takes an event sent after it, whether or not a frame of that part came.
+//! runs the script before it takes an event sent after it, whether or not a frame of that part came. In the other
+//! direction a script can pass a button event queued behind a hover (`PressOrder`). Keep the page in place until the
+//! button is up and the page has reported both events.
+
+use std::time::Instant;
+
+use super::press_order::PRESS_REPORT_TIMEOUT;
 
 /// The mark's size in the page's pixels: two halves of `MARK_WIDTH`, `MAGIC` and the top as a color.
 pub(super) const MARK_WIDTH: f32 = 8.;
@@ -37,6 +43,12 @@ pub(super) struct Slide {
     painted: Option<f32>,
     /// Pixels without a mark came since: what they changed is not in the texture.
     missed: bool,
+    /// Ask once more after an unmarked frame, keeping the last input origin until the script actually goes.
+    retry: bool,
+    /// Releases and presses wait separately. A late mousedown cannot acknowledge a release after a long drag.
+    /// This outlives keyboard focus, which the view can give up before the button reports arrive.
+    unreported: [u32; 2],
+    wait_until: Option<Instant>,
 }
 
 impl Slide {
@@ -70,12 +82,41 @@ impl Slide {
         self.told.map_or(0., |(top, _)| top)
     }
 
+    /// GTK can queue both the press and its release before the page sees either. A grab or a missing DOM event
+    /// must not hold up the next part forever. A release after a long drag gets its own wait.
+    pub fn button_sent(&mut self, down: bool, now: Instant) {
+        if self.wait_until.is_some_and(|until| now >= until) {
+            self.unreported = [0; 2];
+        }
+        self.unreported[usize::from(down)] += 1;
+        self.wait_until = Some(now + PRESS_REPORT_TIMEOUT);
+    }
+
+    pub fn button_reported(&mut self, down: bool) {
+        let pending = &mut self.unreported[usize::from(down)];
+        *pending = pending.saturating_sub(1);
+    }
+
+    /// The latest request replaces any made while waiting. The GTK pump asks for a new placement even if the
+    /// report changed no pixels, so the script, the popup anchor and the listeners change together.
+    pub fn ready(&self, pressed: bool) -> bool {
+        if !self.retry && self.told == Some((self.top, self.page_height)) {
+            return false;
+        }
+        (!pressed && self.unreported == [0; 2]) || self.wait_until.is_none_or(|until| Instant::now() >= until)
+    }
+
+    /// A script sent to the initial empty document may have used up the retry before the host page loaded.
+    pub fn loaded(&mut self) {
+        self.retry = true;
+    }
+
     /// Reads the `mark` of the pixels GTK painted: the top of their part, and whether all of them are new to the
     /// texture, as those of another part are and the first after some without a mark. `None` if they have none, as of a
     /// page that is still to run the script, which it is then told again. The texture has them once `uploaded` says so.
     pub fn painted(&mut self, mark: [u32; 2]) -> Option<(f32, bool)> {
         let [MAGIC, top @ 0..=0x00ff_ffff] = mark else {
-            self.told = None;
+            self.retry |= !self.missed;
             self.missed = true;
             return None;
         };
@@ -90,11 +131,12 @@ impl Slide {
     }
 
     /// The script that has the host page show the part, if it was not told to yet.
-    pub fn script(&mut self) -> Option<String> {
-        let part = (self.top, self.page_height);
-        if self.told.replace(part) == Some(part) {
+    pub fn script(&mut self, pressed: bool) -> Option<String> {
+        if !self.ready(pressed) {
             return None;
         }
+        self.retry = false;
+        self.told = Some((self.top, self.page_height));
         let (top, page_height, color) = (self.top, self.page_height, (self.top / STEP) as u32);
         Some(format!(
             r#"(() => {{
@@ -122,7 +164,7 @@ impl Slide {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAGIC, STEP, Slide};
+    use super::{Instant, MAGIC, PRESS_REPORT_TIMEOUT, STEP, Slide};
 
     /// A slide over a page of 100000 pixels in a list 1000 high.
     fn at(top: f32) -> Slide {
@@ -186,19 +228,19 @@ mod tests {
     #[test]
     fn pixels_stay_where_their_mark_says_until_the_next_part_is_painted() {
         let mut slide = at(0.);
-        assert!(slide.script().is_some());
-        assert_eq!(slide.script(), None, "told once");
+        assert!(slide.script(false).is_some());
+        assert_eq!(slide.script(false), None, "told once");
         assert_eq!(slide.painted([u32::MAX; 2]), None);
-        assert!(slide.script().is_some(), "a page without the mark is told again");
+        assert!(slide.script(false).is_some(), "a page without the mark is told again");
         assert_eq!(slide.painted([MAGIC, 0]), Some((0., true)));
         slide.uploaded(0.);
         assert_eq!(slide.painted([MAGIC, 0]), Some((0., false)));
         assert_eq!(slide.painted([u32::MAX; 2]), None);
         assert_eq!(slide.painted([MAGIC, 0]), Some((0., true)), "what the pixels without a mark changed is still to be taken");
         slide.uploaded(0.);
-        assert!(slide.script().is_some());
+        assert!(slide.script(false).is_some());
         slide.follow(50_000., 1000., 100_000.);
-        let script = slide.script().expect("another part");
+        let script = slide.script(false).expect("another part");
         assert_eq!(slide.painted_top(), 0.);
         let color = (slide.top / STEP) as u32;
         assert!(script.contains(&format!("'#{color:06x}'")) && script.contains(&format!("'-{}px'", slide.top)), "{script}");
@@ -211,19 +253,88 @@ mod tests {
         // An unreadable second sample is not a 24-bit RGB offset.
         assert_eq!(slide.painted([MAGIC, u32::MAX]), None);
         assert_eq!(slide.painted_top(), slide.top);
-        assert!(slide.script().is_some());
+        assert!(slide.script(false).is_some());
         assert_eq!(slide.painted([MAGIC, color]), Some((slide.top, true)));
     }
 
     #[test]
     fn the_pointer_goes_by_the_part_the_page_was_told_not_the_one_painted() {
         let mut slide = at(0.);
-        slide.script();
+        slide.script(false);
         slide.painted([MAGIC, 0]);
         slide.uploaded(0.);
         slide.follow(50_000., 1000., 100_000.);
         assert_eq!(slide.told_top(), 0., "a page that was not told yet shows the part before");
-        slide.script();
+        slide.script(false);
         assert_eq!((slide.told_top(), slide.painted_top()), (slide.top, 0.));
+    }
+
+    #[test]
+    fn a_slide_cannot_pass_a_press_and_release_queued_behind_a_hover() {
+        let mut slide = at(5000.);
+        slide.script(false).unwrap();
+        let first = slide.told_top();
+        slide.uploaded(first);
+
+        // No GTK iteration between the hover, down, scroll and up. GTK taking the release does not mean
+        // that WebKit has delivered either event to the page.
+        let now = Instant::now();
+        slide.button_sent(true, now);
+        slide.follow(5600., 1000., 100_000.);
+        assert_eq!(slide.script(true), None);
+        slide.button_sent(false, now);
+        slide.follow(6200., 1000., 110_000.);
+        assert_eq!(slide.script(false), None, "both events are still queued");
+        // A second click before WebKit catches up needs reports of its own.
+        slide.button_sent(true, now);
+        slide.button_sent(false, now);
+        slide.button_reported(true);
+        slide.button_reported(false);
+        assert_eq!(slide.script(false), None, "only the first click reached the page");
+        slide.button_reported(true);
+        assert_eq!(slide.script(false), None, "mousedown alone releases only the keys");
+        assert_eq!(slide.told_top(), first);
+        slide.button_reported(false);
+        assert!(slide.ready(false), "mouseup wakes placement without waiting for damage");
+        let script = slide.script(false).expect("only the latest request goes");
+        assert!(script.contains(&format!("'-{}px'", slide.top)) && script.contains("'110000px'"));
+        assert_eq!((slide.told_top(), slide.painted_top()), (slide.top, first));
+        assert_eq!(slide.script(false), None);
+    }
+
+    #[test]
+    fn a_held_button_delays_a_slide_but_a_lost_release_cannot_wedge_it() {
+        let mut slide = at(0.);
+        slide.script(false).unwrap();
+        let now = Instant::now();
+        slide.button_sent(true, now - PRESS_REPORT_TIMEOUT);
+        slide.follow(1000., 1000., 100_000.);
+        assert!(slide.script(true).is_some(), "a missing report and release time out");
+
+        slide.follow(4000., 1000., 100_000.);
+        slide.button_sent(false, now);
+        slide.button_reported(true);
+        assert_eq!(slide.script(false), None, "a late release gets its own wait");
+        slide.button_reported(false);
+        assert!(slide.script(false).is_some(), "an expired report is no longer owed");
+
+        slide.button_sent(true, now);
+        slide.button_reported(true);
+        slide.follow(8000., 1000., 100_000.);
+        assert_eq!(slide.script(true), None, "still held after mousedown");
+    }
+
+    #[test]
+    fn repeated_unmarked_frames_retry_once_and_keep_the_input_origin() {
+        let mut slide = at(7000.);
+        slide.script(false).unwrap();
+        for retry in [true, false, false] {
+            assert_eq!(slide.painted([u32::MAX; 2]), None);
+            assert_eq!(slide.told_top(), slide.top);
+            assert_eq!(slide.script(false).is_some(), retry);
+        }
+        slide.loaded();
+        assert!(slide.script(false).is_some(), "the host page replaced the initial document");
+        assert_eq!(slide.script(false), None);
     }
 }
