@@ -905,7 +905,12 @@ impl Offscreen {
         // The top of the part of the page GTK's pixels show.
         let mut part = None;
         if state.slide.is_some() {
-            let painted = self.read_mark(state.zoom, state.size.map_or(0, |(_, height)| height));
+            let Some(painted) = self.read_mark(state.zoom, state.size.map_or(0, |(_, height)| height)) else {
+                // A failed surface read tells us nothing about the page. Retry the pending pixels
+                // on the next pump without repeatedly asking WebKit to run the same script.
+                state.damage = Some(damage);
+                return;
+            };
             let slide = state.slide.as_mut().expect("checked above");
             let Some((top, all_new)) = slide.painted(painted) else { return };
             part = Some(top);
@@ -972,18 +977,18 @@ impl Offscreen {
     }
 
     /// The colors of the two halves of a sliding view's mark, at the bottom left of what GTK painted.
-    fn read_mark(&self, zoom: f64, height: i32) -> [u32; 2] {
+    fn read_mark(&self, zoom: f64, height: i32) -> Option<[u32; 2]> {
         let scale = zoom * f64::from(self.window.scale_factor());
         let bottom = height * self.window.scale_factor();
         let device = |css: f32| (f64::from(css) * scale) as i32;
         let mut pixel = Vec::new();
-        [0.5, 1.5].map(|half| {
+        let mut sample = |half| {
             let at = Bounds::new(point(DevicePixels(device(slide::MARK_WIDTH * half)), DevicePixels(bottom - 1 - device(slide::MARK_HEIGHT * 0.5))), size(DevicePixels(1), DevicePixels(1)));
-            match self.read(at, &mut pixel) {
-                Some(_) if pixel.len() == 4 && pixel[3] == 255 => u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]),
-                _ => u32::MAX,
-            }
-        })
+            self.read(at, &mut pixel)?;
+            let &[blue, green, red, alpha] = pixel.as_slice() else { return None };
+            Some(if alpha == 255 { u32::from_le_bytes([blue, green, red, 0]) } else { u32::MAX })
+        };
+        Some([sample(0.5)?, sample(1.5)?])
     }
 
     /// The view's pixels in `region` (device pixels) as straight-alpha BGRA rows into `out`, and their stride. GTK
